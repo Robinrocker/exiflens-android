@@ -216,3 +216,65 @@ fn malformed_inputs() {
         assert_eq!(parse(bad)["hasExif"], false)
     }
 }
+
+#[test]
+fn nikon_nef_style_tiff_without_jpeg() {
+    let mut raw = tiff(false);
+    assert!(raw.starts_with(b"II*\0"));
+    let make = raw.len() as u32;
+    raw.extend(b"NIKON CORPORATION\0");
+    let model = raw.len() as u32;
+    raw.extend(b"NIKON Z 8\0");
+    raw[14..18].copy_from_slice(&18u32.to_le_bytes());
+    raw[18..22].copy_from_slice(&make.to_le_bytes());
+    raw[26..30].copy_from_slice(&10u32.to_le_bytes());
+    raw[30..34].copy_from_slice(&model.to_le_bytes());
+    let native = exif::Reader::new()
+        .read_from_container(&mut std::io::Cursor::new(&raw))
+        .unwrap();
+    assert!(native
+        .get_field(exif::Tag::FocalLength, exif::In::PRIMARY)
+        .is_some());
+    let p = parse(&raw);
+    let mut expected = parse(&sample());
+    expected["make"] = json!("NIKON CORPORATION");
+    expected["model"] = json!("NIKON Z 8");
+    assert_eq!(p, expected);
+    assert_eq!(p["focalMm"], 35.0);
+    assert_eq!(p["aperture"], 2.8);
+    assert_eq!(p["iso"], 100);
+}
+
+#[test]
+fn dng_subifds_and_thumbnail_fallback() {
+    let mut raw = tiff(false);
+    let expected = parse(&raw);
+    // Reuse the complete Nikon directory at offset 8 as a child of a new IFD0.
+    let table = raw.len() as u32;
+    raw.extend(u32::MAX.to_le_bytes());
+    raw.extend(8u32.to_le_bytes());
+    let root = raw.len() as u32;
+    raw[4..8].copy_from_slice(&root.to_le_bytes());
+    ifd(&mut raw, &[(330, 4, 2, table), (0xc612, 1, 4, 0x0401)]);
+    assert_eq!(parse(&raw), expected);
+    // Inline IFD pointer forming a cycle. The next IFD must still be usable.
+    let pos = root as usize;
+    raw[pos + 4..pos + 6].copy_from_slice(&13u16.to_le_bytes());
+    raw[pos + 6..pos + 10].copy_from_slice(&1u32.to_le_bytes());
+    raw[pos + 10..pos + 14].copy_from_slice(&root.to_le_bytes());
+    raw[pos + 26..pos + 30].copy_from_slice(&8u32.to_le_bytes());
+    assert_eq!(parse(&raw), expected);
+    // Main directory wins over the thumbnail, even for a direct exposure tag.
+    raw[pos + 14..pos + 26].copy_from_slice(&[0x27, 0x88, 3, 0, 1, 0, 0, 0, 200, 0, 0, 0]);
+    assert_eq!(parse(&raw)["iso"], 200);
+    for end in 0..raw.len() {
+        parse(&raw[..end]);
+    }
+}
+
+#[test]
+fn big_endian_tiff_subifd() {
+    let raw = b"MM\0*\0\0\0\x08\0\x01\x01\x4a\0\x04\0\0\0\x01\0\0\0\x1a\0\0\0\0\
+                \0\x01\x88\x27\0\x03\0\0\0\x01\x01\x90\0\0\0\0\0\0";
+    assert_eq!(parse(raw)["iso"], 400);
+}
